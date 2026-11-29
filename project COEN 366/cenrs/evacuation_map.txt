@@ -1,0 +1,3 @@
+CENRS demonstration attachment — HALL evacuation instructions
+This is sample data for the COEN 366 simulated emergency notification project.
+Use the marked exit routes and follow campus personnel instructions.

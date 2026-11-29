@@ -29,6 +29,9 @@ Database it expects (A's Database class already has all of this):
 """
 
 import itertools
+import secrets
+from attachment import encode_name
+from urllib.parse import unquote
 import logging
 import threading
 import time
@@ -37,7 +40,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from incident import (
     Incident, LOCATIONS, CATEGORIES, SEVERITIES, USER_STATUSES,
     PUBLISHER_ROLES, SUBSCRIBER_ROLES, ACTIVE, CLOSED,
-    SENT, PENDING, CONFIRMED, UNCONFIRMED, SUPERSEDED,
+    SENT, PENDING, CONFIRMED, UNCONFIRMED,
     decode_text,
 )
 
@@ -74,27 +77,27 @@ class AlertManager:
         self.lock = threading.RLock()
         self.incidents: Dict[str, Incident] = {}
         self.pending: Dict[int, _Pending] = {}       # outgoing RQ# -> pending
-        self._rq_counter = itertools.count(1)
+        self._rq_counter = itertools.count(secrets.randbits(48) + 1)
 
         self._recover()
 
     # ======================================================================
     # Entry point called by A's UDP server
     # ======================================================================
-    def handle(self, message: str, address: Address) -> Optional[str]:
+    def handle(self, message: str, address: Address, reply_first=None) -> Optional[str]:
         """Process one datagram. Returns the reply to send back to `address`,
-        or None when no reply is due (ALERT_ACK)."""
+        or None when no reply is due (ALERT_ACK) or reply_first already sent it."""
         parts = message.strip().split()
         if not parts:
             return None
         command = parts[0]
         try:
             if command == "PUBLISH_ALERT":
-                return self._publish(parts, address)
+                return self._publish(parts, address, reply_first)
             if command == "UPDATE_ALERT":
-                return self._update(parts, address)
+                return self._update(parts, address, reply_first)
             if command == "CLOSE_ALERT":
-                return self._close(parts, address)
+                return self._close(parts, address, reply_first)
             if command == "ALERT_ACK":
                 self._ack(parts, address)
                 return None
@@ -109,7 +112,7 @@ class AlertManager:
     # ======================================================================
     # 2.3 PUBLISH_ALERT
     # ======================================================================
-    def _publish(self, parts, address):
+    def _publish(self, parts, address, reply_first=None):
         # PUBLISH_ALERT RQ# Category Location Severity Title Description Attachment
         rq = parts[1] if len(parts) > 1 else "0"
         if len(parts) != 8:
@@ -129,6 +132,14 @@ class AlertManager:
         if severity not in SEVERITIES:
             return self._deny("ALERT_DENIED", rq, "Invalid_Severity")
 
+        try:
+            if attachment != "NONE" and encode_name(unquote(attachment)) != attachment:
+                raise ValueError("Invalid filename encoding")
+            if not decode_text(title).strip() or not decode_text(description).strip():
+                raise ValueError("Empty text")
+        except (ValueError, UnicodeError):
+            return self._deny("ALERT_DENIED", rq, "Invalid_Text_Or_Attachment")
+
         with self.lock:
             incident = Incident(
                 incident_id=self._next_incident_id(),
@@ -141,15 +152,15 @@ class AlertManager:
 
         log.info("Incident %s created by %s: %s %s %s", incident.incident_id,
                  name, category, location, severity)
-        # Reply first, then distribute in the background so the publisher
-        # is not kept waiting and the UDP loop is not blocked.
-        self._in_background(self._distribute_new, incident.incident_id)
-        return f"ALERT_ACCEPTED {rq} {incident.incident_id}"
+        # Distribution does not wait for ACKs; timers run independently.
+        # Serialize versions in the UDP request loop.
+        return self._respond_and_distribute(f"ALERT_ACCEPTED {rq} {incident.incident_id}",
+                                            reply_first, self._distribute_new, incident.incident_id)
 
     # ======================================================================
     # 2.6 UPDATE_ALERT
     # ======================================================================
-    def _update(self, parts, address):
+    def _update(self, parts, address, reply_first=None):
         # UPDATE_ALERT RQ# Incident_ID Severity Title Description
         rq = parts[1] if len(parts) > 1 else "0"
         if len(parts) != 6:
@@ -158,6 +169,11 @@ class AlertManager:
 
         if severity not in SEVERITIES:
             return self._deny("UPDATE_DENIED", rq, "Invalid_Severity")
+        try:
+            if not decode_text(title).strip() or not decode_text(description).strip():
+                raise ValueError("Empty text")
+        except (ValueError, UnicodeError):
+            return self._deny("UPDATE_DENIED", rq, "Invalid_Text")
         with self.lock:
             incident, reason = self._check_owner(incident_id, address)
             if reason:
@@ -171,18 +187,23 @@ class AlertManager:
             version = incident.version
 
         log.info("Incident %s updated to version %d (%s)", incident_id, version, severity)
-        self._in_background(self._distribute_update, incident_id)
-        return f"ALERT_UPDATED {rq} {incident_id} {version}"
+        return self._respond_and_distribute(f"ALERT_UPDATED {rq} {incident_id} {version}",
+                                            reply_first, self._distribute_update, incident_id)
 
     # ======================================================================
     # 2.7 CLOSE_ALERT
     # ======================================================================
-    def _close(self, parts, address):
+    def _close(self, parts, address, reply_first=None):
         # CLOSE_ALERT RQ# Incident_ID Reason
         rq = parts[1] if len(parts) > 1 else "0"
         if len(parts) != 4:
             return self._deny("CLOSE_DENIED", rq, "Malformed_Request")
         _, rq, incident_id, reason_text = parts
+        try:
+            if not decode_text(reason_text).strip():
+                raise ValueError("Empty reason")
+        except (ValueError, UnicodeError):
+            return self._deny("CLOSE_DENIED", rq, "Invalid_Reason")
 
         with self.lock:
             incident, reason = self._check_owner(incident_id, address)
@@ -196,8 +217,8 @@ class AlertManager:
 
         log.info("Incident %s closed (version %d): %s", incident_id,
                  incident.version, incident.close_reason)
-        self._in_background(self._distribute_all_clear, incident_id)
-        return f"ALERT_CLOSED {rq} {incident_id}"
+        return self._respond_and_distribute(f"ALERT_CLOSED {rq} {incident_id}",
+                                            reply_first, self._distribute_all_clear, incident_id)
 
     # ======================================================================
     # 2.5 ALERT_ACK
@@ -218,12 +239,8 @@ class AlertManager:
                 state = incident.get_delivery(name, version) if incident else None
                 log.info("Duplicate/late ALERT_ACK rq=%d %s v%d from %s (state=%s)",
                          rq, incident_id, version, name, state)
-                if incident and state in (UNCONFIRMED, PENDING):
-                    # late ack after giving up: still worth recording
-                    incident.set_delivery(name, CONFIRMED, version)
-                    self._persist(incident)
                 return
-            if (p.incident_id, p.version, p.name) != (incident_id, version, name):
+            if (p.incident_id, p.version, p.name, p.addr) != (incident_id, version, name, address):
                 log.warning("ALERT_ACK rq=%d does not match what was sent "
                             "(%s v%d to %s) - ignored", rq, p.incident_id,
                             p.version, p.name)
@@ -249,6 +266,11 @@ class AlertManager:
 
         if name not in self._users_snapshot():
             return self._deny("STATUS_REJECTED", rq, "Not_Registered")
+        sender = self._user_by_address(address)
+        if sender is None or sender[0] != name:
+            return self._deny("STATUS_REJECTED", rq, "Sender_Mismatch")
+        if sender[1].get("role") not in SUBSCRIBER_ROLES:
+            return self._deny("STATUS_REJECTED", rq, "Unauthorized_Role")
         if status not in USER_STATUSES:
             return self._deny("STATUS_REJECTED", rq, "Invalid_Status")
         with self.lock:
@@ -284,13 +306,9 @@ class AlertManager:
         with self.lock:
             incident = self.incidents[incident_id]
             need_ack = incident.severity == "CRITICAL"
-            targets = self._matching_subscribers(incident, include_previous=True)
+            targets = self._matching_subscribers(incident)
             for name, addr in targets:
-                # Someone who never saw the incident gets a full ALERT with the
-                # current state; previous recipients get ALERT_UPDATE.
-                builder = (incident.update_message if name in incident.recipients
-                           else incident.alert_message)
-                self._send_to(incident, name, addr, builder, need_ack)
+                self._send_to(incident, name, addr, incident.update_message, need_ack)
             self._persist(incident)
         log.info("ALERT_UPDATE %s v%d sent to %d subscriber(s)", incident_id,
                  incident.version, len(targets))
@@ -308,19 +326,20 @@ class AlertManager:
 
     def _send_to(self, incident, name, addr, builder, need_ack):
         """Send one message to one subscriber. Caller holds self.lock."""
-        self._supersede_older(incident.incident_id, name, incident.version)
         rq = next(self._rq_counter)
         message = builder(rq)
-        self._send(message, addr)
         if name not in incident.recipients:
             incident.recipients.append(name)
         if need_ack:
             p = _Pending(rq, name, incident.incident_id, incident.version, message, addr)
             self.pending[rq] = p
-            self._start_timer(p)
             incident.set_delivery(name, PENDING)
         else:
             incident.set_delivery(name, SENT)
+        self._persist(incident)
+        self._send(message, addr)
+        if need_ack:
+            self._start_timer(p)
 
     # ---------------- 2.5 timers / retransmission ----------------
     def _start_timer(self, p: _Pending):
@@ -348,20 +367,18 @@ class AlertManager:
             self._send(p.message, p.addr)   # same message, same RQ#
             self._start_timer(p)
 
-    def _supersede_older(self, incident_id, name, new_version):
-        """A newer version replaces any older one still being retried."""
-        for rq, p in list(self.pending.items()):
-            if p.incident_id == incident_id and p.name == name and p.version < new_version:
-                if p.timer:
-                    p.timer.cancel()
-                del self.pending[rq]
-                self.incidents[incident_id].set_delivery(name, SUPERSEDED, p.version)
-                log.info("rq=%d (%s v%d to %s) superseded by v%d",
-                         rq, incident_id, p.version, name, new_version)
-
     # ======================================================================
     # Lookups other parts can use
     # ======================================================================
+    def shutdown(self):
+        with self.lock:
+            for p in self.pending.values():
+                if p.timer:
+                    p.timer.cancel()
+                self.incidents[p.incident_id].set_delivery(p.name, UNCONFIRMED, p.version)
+                self._persist(self.incidents[p.incident_id])
+            self.pending.clear()
+
     def get_incident(self, incident_id) -> Optional[Incident]:
         with self.lock:
             return self.incidents.get(incident_id)
@@ -377,9 +394,10 @@ class AlertManager:
         """Full TCP reply for GET_ACTIVE_ALERTS RQ# Name (spec 2.10):
         header line, then one Incident.to_record() line per incident."""
         if name not in self._users_snapshot():
-            return f"ACTIVE_ALERTS {rq} 0\n"
-        records = self.active_incidents_for(name)
-        lines = [f"ACTIVE_ALERTS {rq} {len(records)}"] + [i.to_record() for i in records]
+            return f"ERROR {rq} Not_Registered\n"
+        with self.lock:
+            records = self.active_incidents_for(name)
+            lines = [f"ACTIVE_ALERTS {rq} {len(records)}"] + [i.to_record() for i in records]
         return "\n".join(lines) + "\n"
 
     def attach_lookup(self, rq, incident_id, file_name) -> str:
@@ -442,6 +460,8 @@ class AlertManager:
         sender = self._user_by_address(address)
         if sender is None:
             return None, "Not_Registered"
+        if sender[1].get("role") not in PUBLISHER_ROLES:
+            return None, "Unauthorized_Role"
         if sender[0] != incident.publisher:
             return None, "Not_Incident_Publisher"
         return incident, None
@@ -459,18 +479,9 @@ class AlertManager:
         return targets
 
     def _user_by_address(self, address) -> Optional[Tuple[str, dict]]:
-        """PUBLISH/UPDATE/CLOSE carry no name, so the sender is identified by
-        the (IP, UDP port) it registered with.  Falls back to port-only when
-        the registered IP differs (e.g. 127.0.0.1 vs a LAN IP) and the port
-        is unique."""
-        ip, port = address
-        users = self._users_snapshot()
-        exact = [(n, u) for n, u in users.items()
-                 if u["ip"] == ip and int(u["udp_port"]) == port]
-        if exact:
-            return exact[0]
-        by_port = [(n, u) for n, u in users.items() if int(u["udp_port"]) == port]
-        return by_port[0] if len(by_port) == 1 else None
+        """Identify by the exact registered UDP endpoint."""
+        return next(((n, u) for n, u in self._users_snapshot().items()
+                     if (u["ip"], int(u["udp_port"])) == address), None)
 
     def _users_snapshot(self):
         with self.db.lock:
@@ -493,5 +504,13 @@ class AlertManager:
         return f"{kind} {rq} {reason}"
 
     @staticmethod
-    def _in_background(fn, *args):
-        threading.Thread(target=fn, args=args, daemon=True).start()
+    def _respond_and_distribute(response, reply_first, distribute, incident_id):
+        # The integrated UDP loop sends the publisher reply before fan-out.
+        # Fan-out itself never waits for ACKs, and preserves incident order.
+        if reply_first is not None:
+            try:
+                reply_first(response)
+            except OSError:
+                log.warning("Publisher response could not be delivered")
+        distribute(incident_id)
+        return response if reply_first is None else None

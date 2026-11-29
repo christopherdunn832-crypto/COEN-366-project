@@ -1,164 +1,115 @@
+"""Thread-safe persistent server state. One atomic JSON snapshot per change."""
 import json
 import os
+import tempfile
 import threading
+from pathlib import Path
 
 
 class Database:
-    def __init__(self):
-        self.lock = threading.Lock()
-
+    def __init__(self, directory='data'):
+        self.lock = threading.RLock()
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / 'state.json'
         self.users = {}
         self.subscriptions = {}
         self.incidents = {}
         self.status_reports = {}
-
         self.load()
 
     def load(self):
-
-        os.makedirs("data", exist_ok=True)
-        self.users = self._load_file("data/users.json")
-        self.subscriptions = self._load_file("data/subscriptions.json")
-        self.incidents = self._load_file("data/incidents.json")
-        self.status_reports = self._load_file("data/status.json")
-
+        with self.lock:
+            if self.path.exists():
+                state = json.loads(self.path.read_text(encoding='utf-8'))
+            else:
+                # Import the original team's four-file database, if present.
+                state = {}
+                for key, filename in [('users','users.json'), ('subscriptions','subscriptions.json'),
+                                      ('incidents','incidents.json'), ('status_reports','status.json')]:
+                    old = self.directory / filename
+                    state[key] = json.loads(old.read_text(encoding='utf-8')) if old.exists() else {}
+            for key in ('users','subscriptions','incidents','status_reports'):
+                value = state.get(key, {})
+                if not isinstance(value, dict):
+                    raise ValueError(f'Invalid database field: {key}')
+                setattr(self, key, value)
+            # Older publication bridge omitted incident_id and delivery metadata.
+            for iid, incident in self.incidents.items():
+                if 'incident_id' not in incident:
+                    # The old bridge stored wire tokens, not decoded text.
+                    from incident import decode_text
+                    for field in ('title', 'description'):
+                        if field in incident:
+                            incident[field] = decode_text(incident[field])
+                    incident['incident_id'] = iid
+            # The old STATUS_REPORT handler stored invalid flat values; do not invent statuses.
+            for iid, reports in list(self.status_reports.items()):
+                if not isinstance(reports, dict):
+                    print(f'Ignoring invalid legacy status record: {iid}', flush=True)
+                    del self.status_reports[iid]
 
     def save(self):
-
-        self._save_file("data/users.json", self.users)
-        self._save_file("data/subscriptions.json", self.subscriptions)
-        self._save_file("data/incidents.json", self.incidents)
-        self._save_file("data/status.json", self.status_reports)
-
-    def _load_file(self, filename):
-        if os.path.exists(filename):
-            with open(filename, "r") as f:
-                return json.load(f)
-        return {}
-
-    def _save_file(self, filename, data):
-        with open(filename, "w") as f:
-            json.dump(data, f, indent=4)
-
-    # --------------------
-    # User Management
-    # --------------------
+        with self.lock:
+            state = {key: getattr(self, key) for key in
+                     ('users','subscriptions','incidents','status_reports')}
+            temp = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.directory,
+                                                 delete=False) as f:
+                    temp = f.name
+                    json.dump(state, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp, self.path)
+                temp = None
+                if os.name == 'posix':
+                    fd = os.open(self.directory, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+            finally:
+                if temp is not None:
+                    os.unlink(temp)
 
     def add_user(self, username, role, ip, udp_port, tcp_port):
         with self.lock:
-
             if username in self.users:
                 return False
-
-            self.users[username] = {
-                "role": role,
-                "ip": ip,
-                "udp_port": udp_port,
-                "tcp_port": tcp_port
-            }
-
+            self.users[username] = dict(role=role, ip=ip, udp_port=udp_port, tcp_port=tcp_port)
             self.save()
             return True
 
     def remove_user(self, username):
         with self.lock:
-
             if username not in self.users:
                 return False
-
-            self.users.pop(username, None)
+            del self.users[username]
             self.subscriptions.pop(username, None)
-            self.status_reports.pop(username, None)
-
+            # Retain historical incident/status/delivery records.
             self.save()
             return True
 
-    # --------------------
-    # Subscriptions
-    # --------------------
-
     def add_subscription(self, username, zone, alert_type):
         with self.lock:
-
-            if username not in self.subscriptions:
-                self.subscriptions[username] = []
-
-            subscription = {
-                "zone": zone,
-                "type": alert_type
-            }
-
-            if subscription not in self.subscriptions[username]:
-                self.subscriptions[username].append(subscription)
-
-            self.save()
+            subscription = dict(zone=zone, type=alert_type)
+            entries = self.subscriptions.setdefault(username, [])
+            if subscription not in entries:
+                entries.append(subscription)
+                self.save()
 
     def remove_subscription(self, username, zone, alert_type):
         with self.lock:
-
-            if username not in self.subscriptions:
-                return
-
-            self.subscriptions[username] = [
-                s for s in self.subscriptions[username]
-                if not (
-                    s["zone"] == zone and
-                    s["type"] == alert_type
-                )
-            ]
-
+            entries = self.subscriptions.get(username, [])
+            self.subscriptions[username] = [s for s in entries if s != dict(zone=zone, type=alert_type)]
             self.save()
-
-    # --------------------
-    # Incidents
-    # --------------------
 
     def add_incident(self, incident_id, incident_data):
         with self.lock:
             self.incidents[incident_id] = incident_data
             self.save()
 
-    def update_incident(self, incident_id, updates):
-        with self.lock:
-
-            if incident_id not in self.incidents:
-                return False
-
-            self.incidents[incident_id].update(updates)
-            self.save()
-
-            return True
-
-    def close_incident(self, incident_id):
-        with self.lock:
-
-            if incident_id not in self.incidents:
-                return False
-
-            self.incidents[incident_id]["status"] = "CLOSED"
-            self.save()
-
-            return True
-
-    # --------------------
-    # Status Reports
-    # --------------------
-
-    def update_status(self, username, status):
-        with self.lock:
-            self.status_reports[username] = status
-            self.save()
-
-    # --------------------
-    # Recovery Helpers
-    # --------------------
-
     def get_active_incidents(self):
-        return {
-            incident_id: incident
-            for incident_id, incident in self.incidents.items()
-            if incident.get("status") != "CLOSED"
-        }
-    def generate_incident_id(self):
-
-        return f"INC{len(self.incidents) + 1:03d}"
+        with self.lock:
+            return {iid: i.copy() for iid, i in self.incidents.items() if i.get('status') == 'ACTIVE'}

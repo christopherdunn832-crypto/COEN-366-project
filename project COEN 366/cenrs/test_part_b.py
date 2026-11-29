@@ -176,10 +176,12 @@ class PartBTests(unittest.TestCase):
         # close: everyone who received it gets ALL_CLEAR, version 3, ack required
         self.assertEqual(self.h.request("Pub", f"CLOSE_ALERT 81 {inc} Building_Reopened"),
                          f"ALERT_CLOSED 81 {inc}")
-        msgs = self.h.drain("Alice", 0.5)
-        clear = [m for m in msgs if m.startswith("ALL_CLEAR")]
-        self.assertRegex(clear[0], rf"^ALL_CLEAR \d+ {inc} 3 Building_Reopened$")
-        self.h.ack("Alice", clear[0])
+        clear = self.h.recv("Alice")
+        while clear and not clear.startswith("ALL_CLEAR"):
+            self.h.ack("Alice", clear)
+            clear = self.h.recv("Alice")
+        self.assertRegex(clear, rf"^ALL_CLEAR \d+ {inc} 3 Building_Reopened$")
+        self.h.ack("Alice", clear)
         time.sleep(0.2)
         i = self.h.am.get_incident(inc)
         self.assertEqual((i.status, i.version), ("CLOSED", 3))
@@ -189,12 +191,13 @@ class PartBTests(unittest.TestCase):
         self.assertEqual(self.h.request("Pub", f"CLOSE_ALERT 10 {inc} X"),
                          "CLOSE_DENIED 10 Incident_Closed")
 
-    def test_unacked_old_version_is_superseded(self):
+    def test_unacked_old_version_keeps_its_retry_timer(self):
         inc = self.publish()
         self.h.recv("Bob")  # Bob doesn't ack v1
         self.h.request("Pub", f"UPDATE_ALERT 2 {inc} INFO Fire_Out All_Good")
         time.sleep(0.2)
-        self.assertEqual(self.h.am.get_incident(inc).get_delivery("Bob", 1), "SUPERSEDED")
+        self.assertEqual(self.h.am.get_incident(inc).get_delivery("Bob", 1), "PENDING")
+        self.assertEqual(self.h.am.get_incident(inc).get_delivery("Bob", 2), "SENT")
 
     def test_status_report(self):
         inc = self.publish(sev="INFO")
