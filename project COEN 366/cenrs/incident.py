@@ -40,10 +40,11 @@ Delivery states:
     PENDING      - sent, waiting for ALERT_ACK (CRITICAL / ALL_CLEAR)
     CONFIRMED    - ALERT_ACK received
     UNCONFIRMED  - 3 attempts made, no ack (or server restarted while pending)
-    SUPERSEDED   - a newer version was sent before this one was acked
+    SUPERSEDED   - legacy state from the previous implementation (read only)
 """
 
 import time
+from urllib.parse import quote, unquote
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional
 
@@ -74,15 +75,16 @@ SUPERSEDED = "SUPERSEDED"
 # ---------------------------------------------------------------------------
 # Every protocol message is space-separated tokens.  Title, Description,
 # close Reason and ALL_CLEAR Message may contain spaces, so on the wire a
-# space is written as "_" (exactly like the spec examples: Fire_Alarm,
-# Evacuate_Building).  Inside the server they are stored with real spaces.
+# space is written as "_" (like the spec examples), while literal underscores,
+# percent signs, Unicode, and other characters use UTF-8 percent encoding.
+# Inside the server they are stored as decoded text.
 def encode_text(text: str) -> str:
     text = (text or "").strip()
-    return text.replace(" ", "_") if text else "NONE"
+    return quote(text, safe="").replace("_", "%5F").replace("%20", "_") if text else "%00"
 
 
 def decode_text(token: str) -> str:
-    return token.replace("_", " ")
+    return "" if token == "%00" else unquote(token.replace("_", " "), errors="strict")
 
 
 @dataclass

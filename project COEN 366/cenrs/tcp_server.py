@@ -1,110 +1,79 @@
+"""Central TCP service: active-alert synchronization only (section 2.10)."""
+import logging
 import socket
 import threading
-import json
+from protocol import request_number
+
+log = logging.getLogger('cenrs.tcp')
 
 
 class TCPServer:
-
-    def __init__(self, host, port, database):
-
+    def __init__(self, host, port, database, alerts):
         self.db = database
-
-        self.server = socket.socket(
-            socket.AF_INET,
-            socket.SOCK_STREAM
-        )
-
+        self.alerts = alerts
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server.bind((host, port))
-        self.server.listen(10)
+        self.server.listen(32)
+        self.server.settimeout(0.2)
+        self.address = self.server.getsockname()
+        self.stopped = threading.Event()
+        self.workers = set()
+        self.lock = threading.Lock()
 
     def start(self):
+        log.info('TCP listening on %s', self.address)
+        while not self.stopped.is_set():
+            try:
+                client, addr = self.server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                if self.stopped.is_set():
+                    break
+                raise
+            worker = threading.Thread(target=self.handle_client, args=(client, addr), daemon=True)
+            with self.lock:
+                self.workers.add(worker)
+            worker.start()
 
-        print("TCP Server Running...")
-
-        while True:
-
-            client, addr = self.server.accept()
-
-            threading.Thread(
-                target=self.handle_client,
-                args=(client,),
-                daemon=True
-            ).start()
-
-    def handle_client(self, client):
-
+    def handle_client(self, client, addr):
+        rq = '0'
         try:
-
-            message = client.recv(4096).decode().strip()
-
-            print(f"TCP: {message}")
-
-            parts = message.split()
-
-            if len(parts) == 0:
-                return
-
-            command = parts[0]
-
-            # -------------------------
-            # GET_ACTIVE_ALERTS
-            # -------------------------
-            if command == "GET_ACTIVE_ALERTS":
-
-                rq = parts[1]
-
-                active_alerts = self.db.get_active_incidents()
-
-                response = {
-                    "type": "ACTIVE_ALERTS",
-                    "rq": rq,
-                    "count": len(active_alerts),
-                    "alerts": active_alerts
-                }
-
-                client.send(
-                    json.dumps(response).encode()
-                )
-
-            # -------------------------
-            # ATTACH_REQ
-            # -------------------------
-            elif command == "ATTACH_REQ":
-
-                incident_id = parts[1]
-
-                if incident_id in self.db.incidents:
-
-                    incident = self.db.incidents[incident_id]
-
-                    response = json.dumps({
-                        "status": "OK",
-                        "incident": incident
-                    })
-
-                else:
-
-                    response = json.dumps({
-                        "status": "ERROR",
-                        "message": "Incident not found"
-                    })
-
-                client.send(response.encode())
-
-            else:
-
-                client.send(
-                    b"UNKNOWN_COMMAND"
-                )
-
-        except Exception as e:
-
-            print(f"[TCP ERROR] {e}")
-
-            client.send(
-                f"ERROR {str(e)}".encode()
-            )
-
+            with client:
+                client.settimeout(5)
+                try:
+                    with client.makefile('rb') as stream:
+                        raw = stream.readline(8193)
+                        if not raw.endswith(b'\n') or len(raw) > 8192:
+                            raise ValueError('Invalid_Header')
+                        message = raw.decode('utf-8').strip()
+                    log.info('RECV %s %s', addr, message)
+                    parts = message.split()
+                    if len(parts) > 1 and request_number(parts[1]):
+                        rq = parts[1]
+                    if len(parts) != 3 or parts[0] != 'GET_ACTIVE_ALERTS' or not request_number(parts[1]):
+                        response = f'ERROR {rq} Malformed_Request\n'
+                    else:
+                        name = parts[2]
+                        with self.db.lock:
+                            user = self.db.users.get(name)
+                        if not user:
+                            response = f'ERROR {rq} Not_Registered\n'
+                        elif user['ip'] != addr[0]:
+                            response = f'ERROR {rq} Sender_Mismatch\n'
+                        else:
+                            response = self.alerts.active_alerts_response(rq, name)
+                except (ValueError, UnicodeError, OSError):
+                    response = f'ERROR {rq} Invalid_Header\n'
+                log.info('SEND %s %s', addr, response.rstrip())
+                client.sendall(response.encode('utf-8'))
+        except OSError as exc:
+            log.warning('TCP connection failed: %s', exc)
         finally:
+            with self.lock:
+                self.workers.discard(threading.current_thread())
 
-            client.close()
+    def close(self):
+        self.stopped.set()
+        self.server.close()

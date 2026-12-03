@@ -12,8 +12,12 @@ CHUNK = 65536
 
 
 def encode_name(name):
-    if not name or name in ('.', '..', 'NONE') or any(c in name for c in '/\\\x00\r\n'):
+    if not name or name in ('.', '..', 'NONE') or any(c in name for c in '/\\:<>|?*\"') or any(ord(c) < 32 for c in name) or name.endswith(('.', ' ')):
         raise ValueError('Invalid filename')
+    if len(name.encode('utf-8')) > 240:
+        raise ValueError('Filename too long')
+    if name.split('.')[0].upper() in {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)), *(f'LPT{i}' for i in range(1, 10))}:
+        raise ValueError('Reserved filename')
     return quote(name, safe='')
 
 
@@ -56,7 +60,7 @@ def read_line(stream):
 class PeerServer:
     def __init__(self, port):
         self.files = {}
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(('0.0.0.0', port))
@@ -72,6 +76,13 @@ class PeerServer:
             raise ValueError('Not a file')
         with self.lock:
             self.files[iid, encode_name(path.name)] = path
+            self.lock.notify_all()
+
+    def withdraw(self, iid):
+        with self.lock:
+            for key in list(self.files):
+                if key[0] == iid:
+                    del self.files[key]
 
     def close(self):
         self.stopped.set()
@@ -98,6 +109,7 @@ class PeerServer:
                         raise ValueError('Malformed_Request')
                     _, rq, _, iid, name = parts
                     with self.lock:
+                        self.lock.wait_for(lambda: (iid, name) in self.files, timeout=0.8)
                         path = self.files.get((iid, name))
                     if path is None:
                         raise ValueError('Unknown_Attachment')
@@ -138,10 +150,14 @@ def download(endpoint, rq, subscriber, iid, name, directory):
     with socket.create_connection(endpoint, timeout=TIMEOUT) as conn:
         with conn.makefile('rb') as stream:
             send_line(conn, f'GET_ATTACHMENT {rq} {subscriber} {iid} {name}')
-            header = read_line(stream)
-            if header[:1] == ['ATTACH_ERROR']:
-                raise ValueError(' '.join(header))
+            publisher_error = False
             try:
+                header = read_line(stream)
+                if header[:1] == ['ATTACH_ERROR']:
+                    if len(header) != 5 or header[1:4] != [rq, iid, name]:
+                        raise ValueError('Invalid_Error_Header')
+                    publisher_error = True
+                    raise ValueError('Publisher_Error_' + header[4])
                 if len(header) != 6 or header[:4] != ['ATTACH_DATA', rq, iid, name]:
                     raise ValueError('Invalid_Header')
                 size = int(header[4])
@@ -164,7 +180,8 @@ def download(endpoint, rq, subscriber, iid, name, directory):
                 temp = None
             except (OSError, ValueError) as exc:
                 try:
-                    send_line(conn, f'ATTACH_ERROR {rq} {iid} {name} ' + ('Transfer_IO_Error' if isinstance(exc, OSError) else str(exc).replace(' ', '_')))
+                    if not publisher_error:
+                        send_line(conn, f'ATTACH_ERROR {rq} {iid} {name} ' + ('Transfer_IO_Error' if isinstance(exc, OSError) else str(exc).replace(' ', '_')))
                 except OSError:
                     pass
                 raise
