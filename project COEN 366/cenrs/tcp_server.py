@@ -20,12 +20,14 @@ class TCPServer:
         self.stopped = threading.Event()
         self.workers = set()
         self.lock = threading.Lock()
-
+    
+    #MAIN EXECUTION LOOP OF TCP SERVER
+   
     def start(self):
         log.info('TCP listening on %s', self.address)
         while not self.stopped.is_set():
             try:
-                client, addr = self.server.accept()
+                client, addr = self.server.accept()  #ACCEPT INCOMING CONNECTIONS
             except TimeoutError:
                 continue
             except OSError:

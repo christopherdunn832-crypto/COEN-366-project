@@ -1,0 +1,83 @@
+{
+  "users": {
+    "CampusSecurity": {
+      "role": "PUBLISHER",
+      "ip": "127.0.0.1",
+      "udp_port": 5100,
+      "tcp_port": 6100
+    },
+    "Alice": {
+      "role": "SUBSCRIBER",
+      "ip": "127.0.0.1",
+      "udp_port": 5001,
+      "tcp_port": 6001
+    },
+    "Bob": {
+      "role": "BOTH",
+      "ip": "127.0.0.1",
+      "udp_port": 5002,
+      "tcp_port": 6002
+    }
+  },
+  "subscriptions": {
+    "Alice": [
+      {
+        "zone": "HALL",
+        "type": "FIRE"
+      }
+    ],
+    "Bob": [
+      {
+        "zone": "ALL",
+        "type": "FIRE"
+      }
+    ]
+  },
+  "incidents": {
+    "INC001": {
+      "incident_id": "INC001",
+      "category": "FIRE",
+      "location": "HALL",
+      "severity": "WARNING",
+      "title": "Fire Controlled",
+      "description": "Remain Outside",
+      "attachment": "evacuation_map.txt",
+      "publisher": "CampusSecurity",
+      "version": 3,
+      "status": "CLOSED",
+      "close_reason": "Building Reopened",
+      "created_at": 1795917228.5823698,
+      "updated_at": 1795917721.45754,
+      "recipients": [
+        "Alice",
+        "Bob"
+      ],
+      "deliveries": {
+        "1": {
+          "Alice": "CONFIRMED",
+          "Bob": "CONFIRMED"
+        },
+        "2": {
+          "Alice": "SENT",
+          "Bob": "SENT"
+        },
+        "3": {
+          "Alice": "CONFIRMED",
+          "Bob": "CONFIRMED"
+        }
+      }
+    }
+  },
+  "status_reports": {
+    "INC001": {
+      "Alice": {
+        "status": "SAFE",
+        "time": 1795917631.7214425
+      },
+      "Bob": {
+        "status": "NEED_HELP",
+        "time": 1795917653.1530266
+      }
+    }
+  }
+}
