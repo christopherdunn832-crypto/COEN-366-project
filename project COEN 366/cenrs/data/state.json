@@ -17,6 +17,24 @@
       "ip": "127.0.0.1",
       "udp_port": 55956,
       "tcp_port": 7003
+    },
+    "P1": {
+      "role": "PUBLISHER",
+      "ip": "127.0.0.1",
+      "udp_port": 56000,
+      "tcp_port": 8001
+    },
+    "C1": {
+      "role": "SUBSCRIBER",
+      "ip": "127.0.0.1",
+      "udp_port": 50216,
+      "tcp_port": 8002
+    },
+    "C2": {
+      "role": "BOTH",
+      "ip": "127.0.0.1",
+      "udp_port": 56099,
+      "tcp_port": 8003
     }
   },
   "subscriptions": {

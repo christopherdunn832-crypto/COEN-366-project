@@ -113,23 +113,69 @@ class PeerServer:
                         path = self.files.get((iid, name))
                     if path is None:
                         raise ValueError('Unknown_Attachment')
-                    # Snapshot to disk so checksum and transmitted bytes match even if source changes.
-                    with path.open('rb') as source, tempfile.TemporaryFile() as snapshot:
+                    
+                    # Create original and compressed file snapshots
+                    with path.open('rb') as source, \
+                            tempfile.TemporaryFile() as snapshot, \
+                            tempfile.TemporaryFile() as compressed:
+
                         size = crc = 0
+
+                        # Initialize the compressor
+                        compressor = zlib.compressobj(level=6)
+
+                        # Read, compress and calculate the checksum
                         while chunk := source.read(CHUNK):
                             snapshot.write(chunk)
+                            compressed.write(compressor.compress(chunk))
                             size += len(chunk)
                             crc = zlib.crc32(chunk, crc)
-                        snapshot.seek(0)
-                        send_line(conn, f'ATTACH_DATA {rq} {iid} {name} {size} {crc:08X}')
+
+                        # Finish compression
+                        compressed.write(compressor.flush())
+                        compressed_size = compressed.tell()
+
+                        # Use compression only if it reduces the file size
+                        if compressed_size < size:
+                            transfer = compressed
+                            transfer_size = compressed_size
+                            savings = (1 - compressed_size / size) * 100
+
+                            header = (
+                                f'ATTACH_DATA {rq} {iid} {name} '
+                                f'{size} {crc:08X} ZLIB {compressed_size}'
+                            )
+
+                            print('[COMPRESSION] Compression enabled')
+                            print(f'[COMPRESSION] Original size: {size} bytes')
+                            print(f'[COMPRESSION] Compressed size: {compressed_size} bytes')
+                            print(f'[COMPRESSION] Space saved: {savings:.2f}%')
+
+                        else:
+                            transfer = snapshot
+                            transfer_size = size
+
+                            header = (
+                                f'ATTACH_DATA {rq} {iid} {name} '
+                                f'{size} {crc:08X}'
+                            )
+
+                            print('[COMPRESSION] Compression not beneficial')
+                            print(f'[COMPRESSION] Sending original {size} bytes')
+
+                        # Send the header and selected file data
+                        transfer.seek(0)
+                        send_line(conn, header)
                         started = True
-                        while chunk := snapshot.read(CHUNK):
+
+                        while chunk := transfer.read(CHUNK):
                             conn.sendall(chunk)
+
                     reply = read_line(stream)
                     if reply != ['ATTACH_OK', rq, iid, name]:
                         print('Transfer not confirmed:', reply)
                     else:
-                        print(f'Transfer confirmed: {size} bytes')
+                        print(f'Transfer confirmed: {size} original bytes, 'f'{transfer_size} payload bytes transmitted')
             except (OSError, ValueError) as exc:
                 print('Publisher transfer failed:', exc)
                 if not started:
@@ -158,24 +204,92 @@ def download(endpoint, rq, subscriber, iid, name, directory):
                         raise ValueError('Invalid_Error_Header')
                     publisher_error = True
                     raise ValueError('Publisher_Error_' + header[4])
-                if len(header) != 6 or header[:4] != ['ATTACH_DATA', rq, iid, name]:
+                                # Accept both compressed and uncompressed headers
+                if len(header) not in (6, 8) or header[:4] != ['ATTACH_DATA', rq, iid, name]:
                     raise ValueError('Invalid_Header')
+
                 size = int(header[4])
+
                 if size < 0 or len(header[5]) != 8:
                     raise ValueError('Invalid_Header')
+
                 expected = int(header[5], 16)
-                remaining, crc = size, 0
+
+                # Determine whether the attachment is compressed
+                compressed = len(header) == 8
+
+                if compressed:
+                    if header[6] != 'ZLIB':
+                        raise ValueError('Unsupported_Compression')
+
+                    transfer_size = int(header[7])
+
+                    if not 0 < transfer_size < size:
+                        raise ValueError('Invalid_Compressed_Size')
+
+                    decompressor = zlib.decompressobj()
+
+                    print('[COMPRESSION] Receiving compressed attachment')
+                    print(f'[COMPRESSION] Original size: {size} bytes')
+                    print(f'[COMPRESSION] Compressed size: {transfer_size} bytes')
+
+                else:
+                    transfer_size = size
+                    decompressor = None
+
+                remaining = transfer_size
+                crc = 0
+                received_size = 0
+
+                                # Receive and decompress the attachment
                 with tempfile.NamedTemporaryFile(dir=directory, delete=False) as output:
                     temp = output.name
+
                     while remaining:
                         chunk = stream.read(min(CHUNK, remaining))
+
                         if not chunk:
                             raise ValueError('Incomplete_Transfer')
-                        output.write(chunk)
+
                         remaining -= len(chunk)
+
+                        # Decompress the received data if necessary
+                        if compressed:
+                            try:
+                                chunk = decompressor.decompress(
+                                    chunk, size - received_size + 1
+                                )
+                            except zlib.error as exc:
+                                raise ValueError('Decompression_Failed') from exc
+
+                            if decompressor.unused_data or decompressor.unconsumed_tail:
+                                raise ValueError('Invalid_Compressed_Data')
+
+                        # Verify that the original file size is not exceeded
+                        received_size += len(chunk)
+
+                        if received_size > size:
+                            raise ValueError('Size_Mismatch')
+
+                        output.write(chunk)
                         crc = zlib.crc32(chunk, crc)
+
+                    # Verify that the compressed stream is complete
+                    if compressed and not decompressor.eof:
+                        raise ValueError('Incomplete_Compressed_Data')
+
+                # Verify the reconstructed file size
+                if received_size != size:
+                    raise ValueError('Size_Mismatch')
+
+                # Verify the original file checksum
                 if crc != expected:
                     raise ValueError('Checksum_Mismatch')
+
+                if compressed:
+                    print('[COMPRESSION] Decompression successful')
+                    print('[COMPRESSION] CRC32 verification passed')
+
                 os.replace(temp, target)
                 temp = None
             except (OSError, ValueError) as exc:
@@ -189,5 +303,13 @@ def download(endpoint, rq, subscriber, iid, name, directory):
                 if temp is not None:
                     os.unlink(temp)
             send_line(conn, f'ATTACH_OK {rq} {iid} {name}')
+            
             print(f'Downloaded {size} bytes to {target}')
+
+            if compressed:
+                savings = (1 - transfer_size / size) * 100
+
+                print(f'[COMPRESSION] Payload received: {transfer_size} bytes')
+                print(f'[COMPRESSION] Original file size: {size} bytes')
+                print(f'[COMPRESSION] Space saved: {savings:.2f}%')
     return target

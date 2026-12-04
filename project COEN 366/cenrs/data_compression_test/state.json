@@ -1,0 +1,75 @@
+{
+  "users": {
+    "Alice": {
+      "role": "SUBSCRIBER",
+      "ip": "127.0.0.1",
+      "udp_port": 56204,
+      "tcp_port": 7002
+    }
+  },
+  "subscriptions": {
+    "Alice": [
+      {
+        "zone": "HALL",
+        "type": "FIRE"
+      }
+    ]
+  },
+  "incidents": {
+    "INC001": {
+      "incident_id": "INC001",
+      "category": "FIRE",
+      "location": "HALL",
+      "severity": "CRITICAL",
+      "title": "Fire Emergency",
+      "description": "Follow the attached evacuation instructions",
+      "attachment": "compression_test.txt",
+      "publisher": "CampusSecurity",
+      "version": 1,
+      "status": "ACTIVE",
+      "close_reason": null,
+      "created_at": 1796355939.079099,
+      "updated_at": 1796355939.0790994,
+      "recipients": [
+        "Alice"
+      ],
+      "deliveries": {
+        "1": {
+          "Alice": "CONFIRMED"
+        }
+      },
+      "total_transmissions": 1,
+      "total_retransmissions": 0,
+      "total_ack_time": 0.002861300017684698,
+      "ack_count": 1
+    },
+    "INC002": {
+      "incident_id": "INC002",
+      "category": "FIRE",
+      "location": "HALL",
+      "severity": "INFO",
+      "title": "Compression Fallback Test",
+      "description": "Testing uncompressed attachment transfer",
+      "attachment": "random_test.bin",
+      "publisher": "CampusSecurity",
+      "version": 1,
+      "status": "ACTIVE",
+      "close_reason": null,
+      "created_at": 1796356177.6105235,
+      "updated_at": 1796356177.610524,
+      "recipients": [
+        "Alice"
+      ],
+      "deliveries": {
+        "1": {
+          "Alice": "SENT"
+        }
+      },
+      "total_transmissions": 1,
+      "total_retransmissions": 0,
+      "total_ack_time": 0.0,
+      "ack_count": 0
+    }
+  },
+  "status_reports": {}
+}
