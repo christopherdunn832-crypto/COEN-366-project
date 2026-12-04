@@ -1,0 +1,94 @@
+{
+  "users": {},
+  "subscriptions": {},
+  "incidents": {
+    "INC001": {
+      "incident_id": "INC001",
+      "category": "FIRE",
+      "location": "HALL",
+      "severity": "CRITICAL",
+      "title": "Fire Detected",
+      "description": "Evacuate the building immediately",
+      "attachment": "NONE",
+      "publisher": "CampusSecurity",
+      "version": 1,
+      "status": "ACTIVE",
+      "close_reason": null,
+      "created_at": 1796352698.5919504,
+      "updated_at": 1796352698.591951,
+      "recipients": [
+        "Alice",
+        "Bob"
+      ],
+      "deliveries": {
+        "1": {
+          "Alice": "CONFIRMED",
+          "Bob": "CONFIRMED"
+        }
+      },
+      "total_transmissions": 2,
+      "total_retransmissions": 0,
+      "total_ack_time": 0.008881300047505647,
+      "ack_count": 2
+    },
+    "INC002": {
+      "incident_id": "INC002",
+      "category": "FIRE",
+      "location": "HALL",
+      "severity": "CRITICAL",
+      "title": "Second Fire Alert",
+      "description": "Evacuate through emergency exits",
+      "attachment": "NONE",
+      "publisher": "CampusSecurity",
+      "version": 1,
+      "status": "ACTIVE",
+      "close_reason": null,
+      "created_at": 1796353316.2234664,
+      "updated_at": 1796353316.2234676,
+      "recipients": [
+        "Alice",
+        "Bob"
+      ],
+      "deliveries": {
+        "1": {
+          "Alice": "CONFIRMED",
+          "Bob": "UNCONFIRMED"
+        }
+      },
+      "total_transmissions": 4,
+      "total_retransmissions": 2,
+      "total_ack_time": 0.004793100000824779,
+      "ack_count": 1
+    },
+    "INC003": {
+      "incident_id": "INC003",
+      "category": "FIRE",
+      "location": "HALL",
+      "severity": "INFO",
+      "title": "Fire Safety Notice",
+      "description": "Fire safety inspection scheduled tomorrow",
+      "attachment": "NONE",
+      "publisher": "CampusSecurity",
+      "version": 1,
+      "status": "ACTIVE",
+      "close_reason": null,
+      "created_at": 1796353664.6253383,
+      "updated_at": 1796353664.6253386,
+      "recipients": [
+        "Alice",
+        "Bob"
+      ],
+      "deliveries": {
+        "1": {
+          "Alice": "SENT",
+          "Bob": "SENT"
+        }
+      },
+      "total_transmissions": 2,
+      "total_retransmissions": 0,
+      "total_ack_time": 0.0,
+      "ack_count": 0
+    }
+  },
+  "status_reports": {}
+}

@@ -1,0 +1,64 @@
+{
+  "users": {
+    "publisher1": {
+      "role": "PUBLISHER",
+      "ip": "127.0.0.1",
+      "udp_port": 55425,
+      "tcp_port": 7001
+    },
+    "subscriber1": {
+      "role": "SUBSCRIBER",
+      "ip": "127.0.0.1",
+      "udp_port": 62477,
+      "tcp_port": 7002
+    },
+    "subscriber2": {
+      "role": "SUBSCRIBER",
+      "ip": "127.0.0.1",
+      "udp_port": 55956,
+      "tcp_port": 7003
+    }
+  },
+  "subscriptions": {
+    "subscriber1": [
+      {
+        "zone": "HALL",
+        "type": "FIRE"
+      }
+    ],
+    "subscriber2": [
+      {
+        "zone": "ALL",
+        "type": "ALL"
+      }
+    ]
+  },
+  "incidents": {
+    "INC001": {
+      "incident_id": "INC001",
+      "category": "FIRE",
+      "location": "HALL",
+      "severity": "CRITICAL",
+      "title": "Fire Alarm",
+      "description": "Evacuate the Hall building immediately",
+      "attachment": "NONE",
+      "publisher": "publisher1",
+      "version": 1,
+      "status": "ACTIVE",
+      "close_reason": null,
+      "created_at": 1796345324.1065288,
+      "updated_at": 1796345324.106529,
+      "recipients": [
+        "subscriber1",
+        "subscriber2"
+      ],
+      "deliveries": {
+        "1": {
+          "subscriber1": "CONFIRMED",
+          "subscriber2": "CONFIRMED"
+        }
+      }
+    }
+  },
+  "status_reports": {}
+}

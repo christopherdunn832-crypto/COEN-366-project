@@ -62,6 +62,9 @@ class _Pending:
         self.attempts = 1
         self.timer: Optional[threading.Timer] = None
 
+        # Record the initial transmission time for ACK statistics
+        self.sent_at = time.monotonic()
+
 
 class AlertManager:
     COMMANDS = {"PUBLISH_ALERT", "UPDATE_ALERT", "CLOSE_ALERT",
@@ -81,9 +84,7 @@ class AlertManager:
 
         self._recover()
 
-    # ======================================================================
     # Entry point called by A's UDP server
-    # ======================================================================
     def handle(self, message: str, address: Address, reply_first=None) -> Optional[str]:
         """Process one datagram. Returns the reply to send back to `address`,
         or None when no reply is due (ALERT_ACK) or reply_first already sent it."""
@@ -109,9 +110,7 @@ class AlertManager:
             return f"ERROR {rq} Internal_Server_Error"
         return None
 
-    # ======================================================================
     # 2.3 PUBLISH_ALERT
-    # ======================================================================
     def _publish(self, parts, address, reply_first=None):
         # PUBLISH_ALERT RQ# Category Location Severity Title Description Attachment
         rq = parts[1] if len(parts) > 1 else "0"
@@ -157,9 +156,7 @@ class AlertManager:
         return self._respond_and_distribute(f"ALERT_ACCEPTED {rq} {incident.incident_id}",
                                             reply_first, self._distribute_new, incident.incident_id)
 
-    # ======================================================================
     # 2.6 UPDATE_ALERT
-    # ======================================================================
     def _update(self, parts, address, reply_first=None):
         # UPDATE_ALERT RQ# Incident_ID Severity Title Description
         rq = parts[1] if len(parts) > 1 else "0"
@@ -190,9 +187,7 @@ class AlertManager:
         return self._respond_and_distribute(f"ALERT_UPDATED {rq} {incident_id} {version}",
                                             reply_first, self._distribute_update, incident_id)
 
-    # ======================================================================
     # 2.7 CLOSE_ALERT
-    # ======================================================================
     def _close(self, parts, address, reply_first=None):
         # CLOSE_ALERT RQ# Incident_ID Reason
         rq = parts[1] if len(parts) > 1 else "0"
@@ -220,9 +215,7 @@ class AlertManager:
         return self._respond_and_distribute(f"ALERT_CLOSED {rq} {incident_id}",
                                             reply_first, self._distribute_all_clear, incident_id)
 
-    # ======================================================================
     # 2.5 ALERT_ACK
-    # ======================================================================
     def _ack(self, parts, address):
         # ALERT_ACK RQ# Incident_ID Version Name
         if len(parts) != 5 or not parts[1].isdigit() or not parts[3].isdigit():
@@ -250,13 +243,18 @@ class AlertManager:
             del self.pending[rq]
             incident = self.incidents[incident_id]
             incident.set_delivery(name, CONFIRMED, version)
+
+            # Record the elapsed time from the initial transmission to the ACK
+            ack_time = time.monotonic() - p.sent_at
+            incident.total_ack_time += ack_time
+            incident.ack_count += 1
+
             self._persist(incident)
+            
         log.info("ALERT_ACK rq=%d: %s confirmed %s v%d (attempt %d)",
                  rq, name, incident_id, version, p.attempts)
 
-    # ======================================================================
     # 2.8 STATUS_REPORT
-    # ======================================================================
     def _status_report(self, parts, address):
         # STATUS_REPORT RQ# Incident_ID Name Status
         rq = parts[1] if len(parts) > 1 else "0"
@@ -288,9 +286,7 @@ class AlertManager:
         log.info("STATUS_REPORT %s: %s is %s", incident_id, name, status)
         return f"STATUS_RECORDED {rq}"
 
-    # ======================================================================
     # Distribution
-    # ======================================================================
     def _distribute_new(self, incident_id):
         with self.lock:
             incident = self.incidents[incident_id]
@@ -336,12 +332,14 @@ class AlertManager:
             incident.set_delivery(name, PENDING)
         else:
             incident.set_delivery(name, SENT)
+        # Count the initial transmission attempt
+        incident.total_transmissions += 1
         self._persist(incident)
         self._send(message, addr)
         if need_ack:
             self._start_timer(p)
 
-    # ---------------- 2.5 timers / retransmission ----------------
+    #  2.5 Timers / Retransmission 
     def _start_timer(self, p: _Pending):
         p.timer = threading.Timer(self.ack_timeout, self._on_timeout, args=(p.rq,))
         p.timer.daemon = True
@@ -361,15 +359,33 @@ class AlertManager:
                 log.warning("No ALERT_ACK from %s for %s v%d after %d attempts "
                             "-> UNCONFIRMED", p.name, p.incident_id, p.version, p.attempts)
                 return
+            
             p.attempts += 1
+
+            # Update transmission and retransmission statistics
+            incident = self.incidents.get(p.incident_id)
+            if incident:
+                incident.total_transmissions += 1
+                incident.total_retransmissions += 1
+                self._persist(incident)
+
             log.info("Timeout rq=%d, retransmitting to %s (attempt %d/%d)",
-                     rq, p.name, p.attempts, self.max_attempts)
+                    rq, p.name, p.attempts, self.max_attempts)
+            
             self._send(p.message, p.addr)   # same message, same RQ#
             self._start_timer(p)
 
-    # ======================================================================
     # Lookups other parts can use
-    # ======================================================================
+
+    # Return delivery statistics for all incidents
+    def get_delivery_statistics(self):
+        with self.lock:
+            return [
+                incident.get_statistics()
+                for incident in self.incidents.values()
+        ]
+
+    
     def shutdown(self):
         with self.lock:
             for p in self.pending.values():
@@ -417,9 +433,7 @@ class AlertManager:
         return (f"ATTACH_INFO {rq} {incident_id} {publisher} {user['ip']} "
                 f"{user['tcp_port']} {file_name}")
 
-    # ======================================================================
     # Internals
-    # ======================================================================
     def _recover(self):
         """Rebuild incidents after a restart. Retransmission timers do not
         survive a crash, so anything still PENDING becomes UNCONFIRMED."""

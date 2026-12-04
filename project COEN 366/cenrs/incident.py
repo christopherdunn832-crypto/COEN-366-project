@@ -48,9 +48,7 @@ from urllib.parse import quote, unquote
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional
 
-# ---------------------------------------------------------------------------
 # Shared constants (A's REGISTERED reply should use these same lists)
-# ---------------------------------------------------------------------------
 LOCATIONS = ["HALL", "EV", "JMSB", "LOYOLA", "SGW", "ALL"]
 CATEGORIES = ["FIRE", "SECURITY", "WEATHER", "POWER", "BUILDING", "GENERAL", "ALL"]
 SEVERITIES = ["INFO", "WARNING", "CRITICAL"]
@@ -70,9 +68,7 @@ UNCONFIRMED = "UNCONFIRMED"
 SUPERSEDED = "SUPERSEDED"
 
 
-# ---------------------------------------------------------------------------
 # Text encoding on the wire
-# ---------------------------------------------------------------------------
 # Every protocol message is space-separated tokens.  Title, Description,
 # close Reason and ALL_CLEAR Message may contain spaces, so on the wire a
 # space is written as "_" (like the spec examples), while literal underscores,
@@ -105,7 +101,14 @@ class Incident:
     recipients: List[str] = field(default_factory=list)
     deliveries: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
-    # ---------------- persistence (used by A) ----------------
+    # Delivery Statistics
+    total_transmissions: int = 0
+    total_retransmissions: int = 0
+    total_ack_time: float = 0.0
+    ack_count: int = 0
+    
+
+    # Persistence (used by A) 
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -114,7 +117,7 @@ class Incident:
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in data.items() if k in known})
 
-    # ---------------- helpers ----------------
+    #  Helpers 
     @property
     def is_active(self) -> bool:
         return self.status == ACTIVE
@@ -138,7 +141,54 @@ class Incident:
         v = str(version if version is not None else self.version)
         return self.deliveries.get(v, {}).get(name)
 
-    # ---------------- wire formats ----------------
+
+    # Delivery statistics 
+    def get_statistics(self) -> dict:
+        # Count delivery states across all incident versions
+        states = [
+            state
+            for version in self.deliveries.values()
+            for state in version.values()
+        ]
+
+        sent = states.count(SENT)
+        pending = states.count(PENDING)
+        confirmed = states.count(CONFIRMED)
+        unconfirmed = states.count(UNCONFIRMED)
+
+        # Total deliveries requiring an acknowledgement
+        ack_required = pending + confirmed + unconfirmed
+
+        # Calculate the current confirmation percentage
+        confirmation_rate = (
+            confirmed / ack_required * 100
+            if ack_required else 0.0
+        )
+
+        # Calculate the average acknowledgement response time
+        average_ack_time = (
+            self.total_ack_time / self.ack_count
+            if self.ack_count else 0.0
+        )
+
+        return {
+            "incident_id": self.incident_id,
+            "version": self.version,
+            "recipients": len(self.recipients),
+            "total_deliveries": len(states),
+            "sent": sent,
+            "ack_required": ack_required,
+            "pending": pending,
+            "confirmed": confirmed,
+            "unconfirmed": unconfirmed,
+            "total_transmissions": self.total_transmissions,
+            "total_retransmissions": self.total_retransmissions,
+            "confirmation_rate": confirmation_rate,
+            "average_ack_time": average_ack_time,
+        }
+
+
+    # Wire formats 
     def alert_message(self, rq) -> str:
         # ALERT RQ# Incident_ID Version Category Location Severity Title Description Attachment
         return (f"ALERT {rq} {self.incident_id} {self.version} {self.category} "
